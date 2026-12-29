@@ -33,8 +33,8 @@ fn run_against(answer: &'static [u8]) -> Output {
 fn healthy_is_zero_and_silent() {
   let output = run_against(b"HTTP/1.1 200 OK\r\n\r\n");
   assert_eq!(output.status.code(), Some(0));
-  assert!(output.stdout.is_empty());
-  assert!(output.stderr.is_empty());
+  assert_eq!(output.stdout, Vec::<u8>::new());
+  assert_eq!(output.stderr, Vec::<u8>::new());
 }
 
 #[test]

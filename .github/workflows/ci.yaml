@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+    branches: [dev, master]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint (fmt + clippy + tests)
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: healthcheck
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Match the toolchain pinned by RUST_VERSION in the Containerfiles and
+      # rust-version in healthcheck/Cargo.toml.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, resolved 2026-12-29
+        with:
+          toolchain: "1.101"
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features --locked --offline -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --offline
+
+  healthcheck-alpine:
+    name: Healthcheck (Alpine, static, release tests)
+    runs-on: ubuntu-26.04
+    container:
+      image: rust:1.101-alpine
+    defaults:
+      run:
+        working-directory: healthcheck
+    env:
+      # Same static build as the healthcheck stage in both Containerfiles.
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Mirrors the Containerfile healthcheck stage: a failed test stops the build.
+      - name: Test and build (release, static)
+        run: |
+          cargo test --release --locked --offline
+          cargo build --release --locked --offline
+          # A static binary has no PT_INTERP program header.
+          if readelf -l target/release/healthcheck | grep -q INTERP; then
+            echo "healthcheck is dynamically linked" >&2
+            exit 1
+          fi
+          ls -l target/release/healthcheck
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check shell scripts
+        run: shellcheck keys.sh rootfs.sh tang-decrypt/rootfs.sh tang-decrypt/tang-decrypt tang-decrypt/tang-encrypt
+
+  images:
+    name: Build & smoke test images (${{ matrix.distro }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, alpine]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install --yes podman
+
+      - name: Build server and tools
+        run: |
+          file=Containerfile
+          [ "${{ matrix.distro }}" = debian ] || file=Containerfile.alpine
+          podman build --format=docker --no-cache --layers=false --file="${file}" \
+            --target=server --tag="localhost/tang:${{ matrix.distro }}" .
+          podman build --format=docker --no-cache --layers=false --file="${file}" \
+            --target=tools --tag="localhost/tang-tools:${{ matrix.distro }}" .
+
+      - name: Smoke test
+        run: |
+          podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
+            "localhost/tang-tools:${{ matrix.distro }}" init
+          podman run --detach --name=tang --publish=8080:8080 --read-only --cap-drop=all \
+            --mount=type=volume,source=tang-keys,destination=/keys,readonly=true \
+            "localhost/tang:${{ matrix.distro }}"
+          for _ in $(seq 1 30); do
+            curl --silent --fail --output=/dev/null http://localhost:8080/adv && break
+            sleep 1
+          done
+          curl --silent --fail http://localhost:8080/version | tee /dev/stderr | grep --quiet '"hybrid_recovery":true'
+          podman healthcheck run tang
+          podman rm --force tang
+
+      - name: Cleanup
+        if: always()
+        run: podman rm --force tang 2>/dev/null || true
