@@ -1,6 +1,6 @@
 name: Publish
 
-# Build, push and scan the tang and tang-tools images on Docker Hub.
+# Build, push and scan the tang-pqc, tang-tools and tang-decrypt images on Docker Hub.
 #
 # Trigger model mirrors acme-client-rs/docker-publish.yaml: chained off the CI
 # workflow via workflow_run, so images are published only after lint,
@@ -77,11 +77,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: tang
+          - image: tang-pqc
             target: server
             context: .
             distro: debian
-          - image: tang
+          - image: tang-pqc
             target: server
             context: .
             distro: alpine
@@ -139,7 +139,7 @@ jobs:
         run: |
           # --format=docker keeps HEALTHCHECK; the OCI format drops it.
           case "${{ matrix.image }}" in
-            tang)
+            tang-pqc)
               podman image inspect "${IMAGE}" --format '{{json .Config.Healthcheck}}' \
                 | grep --quiet '/usr/libexec/healthcheck'
               ;;
