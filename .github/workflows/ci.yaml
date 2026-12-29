@@ -96,11 +96,15 @@ jobs:
           podman build --format=docker --no-cache --layers=false --file="${file}" \
             --target=tools --tag="localhost/tang-tools:${{ matrix.distro }}" .
 
-      - name: Smoke test
+      - name: Smoke test (seccomp profile, no-new-privileges)
         run: |
           podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
             "localhost/tang-tools:${{ matrix.distro }}" init
+          # seccomp.json requires no-new-privileges, as tang.container sets
+          # NoNewPrivileges=true: crun then loads seccomp after dropping
+          # capabilities, so its own PR_CAPBSET_DROP is not blocked.
           podman run --detach --name=tang --publish=8080:8080 --read-only --cap-drop=all \
+            --security-opt=no-new-privileges --security-opt=seccomp=seccomp.json \
             --mount=type=volume,source=tang-keys,destination=/keys,readonly=true \
             "localhost/tang:${{ matrix.distro }}"
           for _ in $(seq 1 30); do
@@ -186,6 +190,7 @@ jobs:
           thp="$(podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
             localhost/tang-tools:${{ matrix.distro }} show | awk '$1 == "active" && $2 == "ES512" { print $3 }')"
           podman run --detach --name=tang --publish="${port}:8080" --read-only --cap-drop=all \
+            --security-opt=no-new-privileges --security-opt=seccomp=seccomp.json \
             --mount=type=volume,source=tang-keys,destination=/keys,readonly=true localhost/tang:${{ matrix.distro }}
           for _ in $(seq 1 30); do
             curl --silent --fail --output=/dev/null "http://localhost:${port}/adv" && break

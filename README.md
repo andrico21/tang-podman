@@ -50,6 +50,11 @@ systemctl --user start tang
 loginctl enable-linger          # start at boot without login
 ```
 
+`seccomp.json` requires `--security-opt=no-new-privileges` (`NoNewPrivileges=true` in
+`tang.container`): without it crun loads seccomp before dropping capabilities, its own
+`PR_CAPBSET_DROP` is blocked and the container does not start. When running manually with the
+profile, pass `--security-opt=no-new-privileges --security-opt=seccomp=seccomp.json`.
+
 ## Kubernetes / OpenShift
 
 Create the keys once, then every replica uses the same Secret:

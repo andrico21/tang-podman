@@ -12,6 +12,8 @@ Mount=type=volume,source=tang-keys,destination=/keys,readonly=true,noexec,nosuid
 ReadOnly=true
 ReadOnlyTmpfs=false
 DropCapability=all
+# seccomp.json requires this: without it crun loads seccomp before dropping
+# capabilities, blocking its own PR_CAPBSET_DROP and failing to start.
 NoNewPrivileges=true
 SeccompProfile=%h/.config/containers/tang-seccomp.json
 PidsLimit=128
