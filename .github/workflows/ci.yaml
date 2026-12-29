@@ -74,7 +74,7 @@ jobs:
         run: shellcheck keys.sh rootfs.sh tang-decrypt/rootfs.sh tang-decrypt/tang-decrypt tang-decrypt/tang-encrypt
 
   images:
-    name: Build & smoke test images (${{ matrix.distro }})
+    name: Build & test images (${{ matrix.distro }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
@@ -111,6 +111,136 @@ jobs:
           podman healthcheck run tang
           podman rm --force tang
 
+      - name: Key lifecycle
+        run: |
+          tools="localhost/tang-tools:${{ matrix.distro }}"
+          keys=tang-keys
+          restore_keys=tang-keys-restore
+          podman volume rm --force "${restore_keys}" 2>/dev/null || true
+          show1="$(podman run --rm --mount="type=volume,source=${keys},destination=/keys" "${tools}" show)"
+          echo "${show1}"
+          for alg in ES512 ML-KEM-512 ML-KEM-768 ML-KEM-1024; do
+            echo "${show1}" | grep --quiet --extended-regexp "^active +${alg} " || {
+              echo "missing active ${alg} key" >&2
+              exit 1
+            }
+          done
+          old_thp="$(echo "${show1}" | awk '$1 == "active" && $2 == "ES512" { print $3 }')"
+          podman run --rm --mount="type=volume,source=${keys},destination=/keys" "${tools}" rotate >/dev/null
+          show2="$(podman run --rm --mount="type=volume,source=${keys},destination=/keys" "${tools}" show)"
+          echo "${show2}" | grep --quiet --extended-regexp "^old +ES512 +${old_thp}$" || {
+            echo "rotated-out ES512 key ${old_thp} is not listed as old" >&2
+            exit 1
+          }
+          new_thp="$(echo "${show2}" | awk '$1 == "active" && $2 == "ES512" { print $3 }')"
+          [ "${old_thp}" != "${new_thp}" ]
+          podman run --rm --mount="type=volume,source=${keys},destination=/keys" "${tools}" backup > backup.tar
+          podman run --rm --interactive --mount="type=volume,source=${restore_keys},destination=/keys" \
+            "${tools}" restore < backup.tar >/dev/null
+          show3="$(podman run --rm --mount="type=volume,source=${restore_keys},destination=/keys" "${tools}" show)"
+          [ "${show2}" = "${show3}" ]
+          rm --force backup.tar
+          podman volume rm --force "${keys}" "${restore_keys}" 2>/dev/null || true
+
       - name: Cleanup
         if: always()
-        run: podman rm --force tang 2>/dev/null || true
+        run: |
+          podman rm --force tang 2>/dev/null || true
+          podman volume rm --force tang-keys tang-keys-restore 2>/dev/null || true
+          rm --force backup.tar 2>/dev/null || true
+
+  e2e:
+    name: End-to-end encrypt/decrypt (${{ matrix.distro }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian, alpine]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install --yes podman
+
+      - name: Build tang, tang-tools and tang-decrypt
+        run: |
+          file=Containerfile
+          decrypt_file=tang-decrypt/Containerfile
+          if [ "${{ matrix.distro }}" = alpine ]; then
+            file=Containerfile.alpine
+            decrypt_file=tang-decrypt/Containerfile.alpine
+          fi
+          podman build --format=docker --no-cache --layers=false --file="${file}" \
+            --target=server --tag="localhost/tang:${{ matrix.distro }}" .
+          podman build --format=docker --no-cache --layers=false --file="${file}" \
+            --target=tools --tag="localhost/tang-tools:${{ matrix.distro }}" .
+          podman build --format=docker --no-cache --layers=false --file="${decrypt_file}" \
+            --tag="localhost/tang-decrypt:${{ matrix.distro }}" tang-decrypt
+
+      - name: Classic and post-quantum round-trip
+        run: |
+          port=8080
+          podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
+            localhost/tang-tools:${{ matrix.distro }} init >/dev/null
+          thp="$(podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
+            localhost/tang-tools:${{ matrix.distro }} show | awk '$1 == "active" && $2 == "ES512" { print $3 }')"
+          podman run --detach --name=tang --publish="${port}:8080" --read-only --cap-drop=all \
+            --mount=type=volume,source=tang-keys,destination=/keys,readonly=true localhost/tang:${{ matrix.distro }}
+          for _ in $(seq 1 30); do
+            curl --silent --fail --output=/dev/null "http://localhost:${port}/adv" && break
+            sleep 1
+          done
+          mkdir --parents in out
+          chmod 0777 in out
+          printf '%s' classic-secret | podman run --rm --interactive --network=host \
+            --entrypoint=tang-encrypt localhost/tang-decrypt:${{ matrix.distro }} --pin=tang \
+            "http://127.0.0.1:${port}=${thp}" > in/classic.jwe
+          printf '%s' pqc-secret | podman run --rm --interactive --network=host \
+            --entrypoint=tang-encrypt localhost/tang-decrypt:${{ matrix.distro }} \
+            "http://127.0.0.1:${port}=${thp}" > in/pqc.jwe
+          for alg in ML-KEM-512 ML-KEM-768 ML-KEM-1024; do
+            printf '%s' "secret-${alg}" | podman run --rm --interactive --network=host \
+              --entrypoint=clevis localhost/tang-decrypt:${{ matrix.distro }} encrypt tang-pqc \
+              "{\"url\":\"http://127.0.0.1:${port}\",\"thp\":\"${thp}\",\"alg\":\"${alg}\"}" \
+              > "in/${alg}.jwe"
+          done
+          decrypt() {
+            podman run --rm --network=host --user 0:0 --read-only \
+              --mount="type=bind,source=${PWD}/in,destination=/encrypted,readonly" \
+              --mount="type=bind,source=${PWD}/$1,destination=/decrypted" \
+              --env "TANG_URL=http://127.0.0.1:${port}" localhost/tang-decrypt:${{ matrix.distro }}
+          }
+          decrypt out
+          [ "$(cat out/classic)" = classic-secret ]
+          [ "$(cat out/pqc)" = pqc-secret ]
+          for alg in ML-KEM-512 ML-KEM-768 ML-KEM-1024; do
+            [ "$(cat "out/${alg}")" = "secret-${alg}" ]
+          done
+          # Rotated-out keys keep serving existing ciphertext.
+          podman run --rm --mount=type=volume,source=tang-keys,destination=/keys \
+            localhost/tang-tools:${{ matrix.distro }} rotate >/dev/null
+          mkdir --parents out-rotated
+          chmod 0777 out-rotated
+          decrypt out-rotated
+          [ "$(cat out-rotated/classic)" = classic-secret ]
+          [ "$(cat out-rotated/pqc)" = pqc-secret ]
+          # Corrupted ciphertext fails the init container.
+          mkdir --parents bad out-bad
+          echo garbage > bad/x.jwe
+          chmod 0777 out-bad
+          if podman run --rm --network=host --user 0:0 --read-only \
+            --mount="type=bind,source=${PWD}/bad,destination=/encrypted,readonly" \
+            --mount="type=bind,source=${PWD}/out-bad,destination=/decrypted" \
+            --env "TANG_URL=http://127.0.0.1:${port}" localhost/tang-decrypt:${{ matrix.distro }}; then
+            echo "corrupted ciphertext unexpectedly decrypted" >&2
+            exit 1
+          fi
+          podman rm --force tang
+
+      - name: Cleanup
+        if: always()
+        run: |
+          podman rm --force tang 2>/dev/null || true
+          podman volume rm --force tang-keys 2>/dev/null || true
+          rm --recursive --force in out out-rotated bad out-bad 2>/dev/null || true

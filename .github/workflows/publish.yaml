@@ -1,0 +1,246 @@
+name: Publish
+
+# Build, push and scan the tang and tang-tools images on Docker Hub.
+#
+# Trigger model mirrors acme-client-rs/docker-publish.yaml: chained off the CI
+# workflow via workflow_run, so images are published only after lint,
+# shellcheck, the healthcheck build and the image tests have passed. Also
+# runnable by hand with workflow_dispatch. workflow_run uses the workflow
+# file from the default branch and github.sha points at master HEAD, so the
+# triggering commit is recovered from workflow_run.head_sha.
+#
+# Tags are `debian` and `alpine` (no `latest`), as the README specifies.
+#
+# Required repository secrets (same names as acme-client-rs):
+#   DOCKERHUB_USERNAME - Docker Hub username (image namespace)
+#   DOCKERHUB_TOKEN    - Docker Hub Personal Access Token with Read+Write
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+env:
+  REGISTRY: docker.io
+  SOURCE_BRANCH: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref_name }}
+  SOURCE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  preflight:
+    name: Gate & verify source
+    runs-on: ubuntu-26.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'master'
+      )
+    outputs:
+      publish: ${{ steps.flags.outputs.publish }}
+    steps:
+      - name: Checkout source at triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+
+      - name: Compute publish flag
+        id: flags
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ "${{ env.SOURCE_BRANCH }}" != "master" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "${DOCKERHUB_USERNAME}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "::warning::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets are not set; skipping image publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Publish ${{ matrix.image }}:${{ matrix.distro }}
+    needs: preflight
+    if: needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: tang
+            target: server
+            context: .
+            distro: debian
+          - image: tang
+            target: server
+            context: .
+            distro: alpine
+          - image: tang-tools
+            target: tools
+            context: .
+            distro: debian
+          - image: tang-tools
+            target: tools
+            context: .
+            distro: alpine
+          - image: tang-decrypt
+            target: ""
+            context: tang-decrypt
+            distro: debian
+          - image: tang-decrypt
+            target: ""
+            context: tang-decrypt
+            distro: alpine
+    steps:
+      - name: Checkout source at triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install --yes podman
+
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "${DOCKERHUB_TOKEN}" | podman login "${REGISTRY}" \
+            --username "${DOCKERHUB_USERNAME}" --password-stdin
+
+      - name: Build image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          file=Containerfile
+          [ "${{ matrix.distro }}" = debian ] || file=Containerfile.alpine
+          if [ "${{ matrix.image }}" = tang-decrypt ]; then
+            file="tang-decrypt/${file}"
+          fi
+          image="${REGISTRY}/${DOCKERHUB_USERNAME}/${{ matrix.image }}:${{ matrix.distro }}"
+          echo "IMAGE=${image}" >> "${GITHUB_ENV}"
+          build_args=(--format=docker --no-cache --layers=false --file="${file}")
+          if [ -n "${{ matrix.target }}" ]; then
+            build_args+=(--target="${{ matrix.target }}")
+          fi
+          podman build "${build_args[@]}" --tag="${image}" "${{ matrix.context }}"
+
+      - name: Verify image metadata
+        run: |
+          # --format=docker keeps HEALTHCHECK; the OCI format drops it.
+          case "${{ matrix.image }}" in
+            tang)
+              podman image inspect "${IMAGE}" --format '{{json .Config.Healthcheck}}' \
+                | grep --quiet '/usr/libexec/healthcheck'
+              ;;
+            tang-tools)
+              podman image inspect "${IMAGE}" --format '{{json .Config.Entrypoint}}' \
+                | grep --quiet '/usr/local/bin/keys'
+              ;;
+            tang-decrypt)
+              podman image inspect "${IMAGE}" --format '{{json .Config.Entrypoint}}' \
+                | grep --quiet '/usr/bin/tang-decrypt'
+              ;;
+          esac
+
+      - name: Push image
+        run: podman push "${IMAGE}"
+
+      - name: Run Trivy image scan (SARIF for GitHub Code Scanning)
+        uses: aquasecurity/trivy-action@master
+        env:
+          TRIVY_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TRIVY_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scan-type: image
+          scanners: vuln
+          vuln-type: os,library
+          format: sarif
+          output: trivy-results-${{ matrix.image }}-${{ matrix.distro }}.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+          limit-severities-for-sarif: true
+
+      - name: Run Trivy image scan (full JSON report)
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        env:
+          TRIVY_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TRIVY_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scan-type: image
+          scanners: vuln
+          vuln-type: os,library
+          format: json
+          output: trivy-results-${{ matrix.image }}-${{ matrix.distro }}.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+          # Trivy binary already installed by the previous step.
+          skip-setup-trivy: true
+
+      - name: Upload Trivy SARIF to GitHub Code Scanning
+        if: always() && hashFiles(format('trivy-results-{0}-{1}.sarif', matrix.image, matrix.distro)) != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results-${{ matrix.image }}-${{ matrix.distro }}.sarif
+          category: trivy-image-${{ matrix.image }}-${{ matrix.distro }}
+
+      - name: Render Trivy summary on run page
+        if: always() && hashFiles(format('trivy-results-{0}-{1}.json', matrix.image, matrix.distro)) != ''
+        shell: bash
+        run: |
+          counts="$(jq -r '
+            [.Results[]?.Vulnerabilities[]? // empty] as $vs
+            | {
+                CRITICAL: ([$vs[] | select(.Severity=="CRITICAL")] | length),
+                HIGH:     ([$vs[] | select(.Severity=="HIGH")]     | length),
+                MEDIUM:   ([$vs[] | select(.Severity=="MEDIUM")]   | length),
+                LOW:      ([$vs[] | select(.Severity=="LOW")]      | length),
+                UNKNOWN:  ([$vs[] | select(.Severity=="UNKNOWN")]  | length),
+                TOTAL:    ($vs | length)
+              }
+            | "\(.CRITICAL)\t\(.HIGH)\t\(.MEDIUM)\t\(.LOW)\t\(.UNKNOWN)\t\(.TOTAL)"
+          ' "trivy-results-${{ matrix.image }}-${{ matrix.distro }}.json")"
+          IFS=$'\t' read -r crit high med low unk total <<< "${counts}"
+          {
+            echo "## Image scan (Trivy) — ${{ matrix.image }}:${{ matrix.distro }}"
+            echo ""
+            echo "Scan target: \`${IMAGE}\`"
+            echo ""
+            echo "| Severity | Count |"
+            echo "|---|---:|"
+            echo "| CRITICAL | ${crit} |"
+            echo "| HIGH | ${high} |"
+            echo "| MEDIUM | ${med} |"
+            echo "| LOW | ${low} |"
+            echo "| UNKNOWN | ${unk} |"
+            echo "| **Total** | **${total}** |"
+            echo ""
+            echo "Full JSON + SARIF reports retained 90 days as workflow artifact \`trivy-reports-${{ matrix.image }}-${{ matrix.distro }}\`."
+            echo "CRITICAL/HIGH findings (fixed-only) also published to the **Security → Code scanning** tab."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload full Trivy reports as workflow artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-reports-${{ matrix.image }}-${{ matrix.distro }}
+          path: |
+            trivy-results-${{ matrix.image }}-${{ matrix.distro }}.sarif
+            trivy-results-${{ matrix.image }}-${{ matrix.distro }}.json
+          if-no-files-found: error
+          retention-days: 90
