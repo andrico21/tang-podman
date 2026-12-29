@@ -156,7 +156,7 @@ jobs:
       - name: Push image
         run: podman push "${IMAGE}"
 
-      - name: Update Docker Hub description
+      - name: Update Docker Hub description and README
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -164,26 +164,30 @@ jobs:
           case "${{ matrix.image }}" in
             tang-pqc)
               description='Tang server with post-quantum ML-KEM keys (Debian and Alpine)'
+              readme=README.md
               ;;
             tang-tools)
               description='Key management CLI for tang-pqc: init, show, rotate, backup, restore'
+              readme=README.md
               ;;
             tang-decrypt)
               description='Kubernetes init container that decrypts clevis/tang-pqc secrets'
+              readme=tang-decrypt/README.md
               ;;
           esac
           token="$(curl -fsS -X POST https://hub.docker.com/v2/users/login \
             -H 'content-type: application/json' \
             --data "$(jq -n --arg username "${DOCKERHUB_USERNAME}" --arg password "${DOCKERHUB_TOKEN}" \
               '{username: $username, password: $password}')" | jq -er .token)"
-          payload="$(jq -n --arg description "${description}" '{description: $description}')"
+          payload="$(jq -n --arg description "${description}" --rawfile full_description "${readme}" \
+            '{description: $description, full_description: $full_description}')"
           endpoint="https://hub.docker.com/v2/repositories/${DOCKERHUB_USERNAME}/${{ matrix.image }}/"
           for scheme in Bearer JWT; do
             code="$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH "${endpoint}" \
               -H "Authorization: ${scheme} ${token}" \
               -H 'content-type: application/json' --data "${payload}")"
             if [ "${code}" = 200 ] || [ "${code}" = 204 ]; then
-              echo "Docker Hub description updated for ${{ matrix.image }} (HTTP ${code})"
+              echo "Docker Hub description and README updated for ${{ matrix.image }} (HTTP ${code})"
               exit 0
             fi
           done
