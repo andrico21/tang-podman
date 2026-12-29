@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-encrypted
+stringData:
+  # output of "clevis encrypt", see README. Safe to keep in git.
+  db-password.jwe: REPLACE_ME
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # lets the app read the files under its own uid. Remove on OpenShift, it sets its own
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: decrypt
+          image: registry.example.com/tang-decrypt:debian
+          env:
+            # one address, or several separated by spaces
+            - name: TANG_URL
+              value: http://tang-a.example.com http://tang-b.example.com http://tang-c.example.com
+            - name: ENCRYPTED_PATH
+              value: /encrypted
+            - name: DECRYPTED_PATH
+              value: /decrypted
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: encrypted
+              mountPath: /encrypted
+              readOnly: true
+            - name: decrypted
+              mountPath: /decrypted
+      containers:
+        - name: app
+          image: registry.example.com/app:latest
+          volumeMounts:
+            # /run/secrets/app/db-password
+            - name: decrypted
+              mountPath: /run/secrets/app
+              readOnly: true
+      volumes:
+        - name: encrypted
+          secret:
+            secretName: app-encrypted
+            defaultMode: 0444
+        # memory, never written to the node's disk
+        - name: decrypted
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi

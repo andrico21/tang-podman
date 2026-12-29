@@ -1,0 +1,79 @@
+# Alpine edge variant. Kubernetes init container that decrypts Secrets with tang.
+# Inside: clevis, jose, curl, bash. No package manager.
+#
+# clevis and jose are built from upstream releases: post-quantum (ML-KEM) needs
+# clevis >= 26, jose >= 16 and OpenSSL >= 3.5.
+ARG BASE=docker.io/library/alpine:edge
+ARG TZ=UTC
+# extra options for every apk call, e.g. --no-check-certificate behind a TLS-inspecting proxy
+ARG APK_OPTS=
+ARG JOSE_VERSION=16
+# clevis.patch is made for this commit, change version, commit and patch together
+ARG CLEVIS_VERSION=26
+ARG CLEVIS_COMMIT=c2bbb0c856ec5956f0d4bc54ecaa245e9a8439e1
+
+FROM ${BASE} AS build
+ARG APK_OPTS
+ARG JOSE_VERSION
+ARG CLEVIS_COMMIT
+# coreutils, grep, sed, tar: busybox versions have no long options
+RUN apk ${APK_OPTS} upgrade --no-cache && \
+  apk ${APK_OPTS} add --no-cache \
+    build-base bash meson patch pkgconf xz coreutils grep sed tar \
+    curl curl-dev jansson-dev openssl-dev zlib-dev
+ADD https://github.com/latchset/jose/releases/download/v${JOSE_VERSION}/jose-${JOSE_VERSION}.tar.xz /src/jose.tar
+ADD https://github.com/latchset/clevis/archive/${CLEVIS_COMMIT}.tar.gz /src/clevis.tar
+COPY clevis.patch /src/
+WORKDIR /src
+# -fhardened (GCC 14+): stack protector, stack clash, fortify, zeroed variables, CET; PIE and full RELRO are set below
+# clevis.patch: tang addresses from TANG_URL, no disk encryption and initramfs parts
+# mlkem/tang-pqc=enabled: fail the build rather than silently produce an image without PQC
+RUN set -o errexit -o nounset; \
+  export CFLAGS="-O2 -fhardened -Wno-hardened" LDFLAGS="-Wl,-z,relro,-z,now"; \
+  export CXXFLAGS="${CFLAGS}"; \
+  build() { \
+    name=${1}; shift; \
+    mkdir "${name}"; tar --extract --file="${name}.tar" --directory="${name}" --strip-components=1 --no-same-owner; \
+    [ "${name}" != clevis ] || patch --directory=clevis --strip=1 --input=../clevis.patch; \
+    meson setup "${name}/b" "${name}" --prefix=/usr --libdir=lib --buildtype=plain -Db_pie=true -Dwerror=false "${@}"; \
+    DESTDIR=/app meson install -C "${name}/b"; \
+  }; \
+  build jose -Dmlkem=enabled -Ddefault_library=shared; \
+  cp --archive /app/usr/. /usr/; \
+  build clevis -Dtang-pqc=enabled -Dpkcs11=disabled -Dtpm1=disabled
+
+FROM ${BASE} AS rootfs
+ARG APK_OPTS
+RUN apk ${APK_OPTS} upgrade --no-cache && \
+  apk ${APK_OPTS} add --no-cache \
+    bash ca-certificates coreutils curl grep sed \
+    jansson libcrypto3 libcurl libstdc++ tzdata zlib
+COPY --from=build /app/usr/ /usr/
+COPY --chmod=0755 tang-decrypt tang-encrypt /usr/bin/
+COPY rootfs.sh /rootfs.sh
+RUN sh /rootfs.sh /out \
+  /bin/bash /bin/cat /bin/mv /usr/bin/timeout /usr/bin/curl /usr/bin/jose /usr/bin/tang-decrypt /usr/bin/tang-encrypt \
+  /usr/bin/clevis /usr/bin/clevis-decrypt /usr/bin/clevis-*-sss /usr/bin/clevis-*-tang /usr/bin/clevis-*-tang-pqc
+
+FROM scratch
+ARG TZ
+ENV TZ=${TZ} \
+  PATH=/usr/bin:/bin \
+  ENCRYPTED_PATH=/encrypted \
+  DECRYPTED_PATH=/decrypted \
+  TANG_URL= \
+  TIMEOUT=30
+COPY --from=rootfs /out /
+USER 65532:65532
+ENTRYPOINT ["/usr/bin/tang-decrypt"]
+ARG BASE
+ARG JOSE_VERSION
+ARG CLEVIS_VERSION
+LABEL org.opencontainers.image.title="tang-decrypt" \
+  org.opencontainers.image.description="Kubernetes init container that decrypts Secrets with tang. clevis ${CLEVIS_VERSION}, jose ${JOSE_VERSION}." \
+  org.opencontainers.image.version="${CLEVIS_VERSION}" \
+  org.opencontainers.image.licenses="GPL-3.0-or-later AND Apache-2.0" \
+  org.opencontainers.image.url="https://github.com/latchset/clevis" \
+  org.opencontainers.image.source="https://github.com/latchset/clevis/tree/v${CLEVIS_VERSION}" \
+  org.opencontainers.image.documentation="https://github.com/latchset/clevis/blob/v${CLEVIS_VERSION}/README.md" \
+  org.opencontainers.image.base.name="${BASE}"

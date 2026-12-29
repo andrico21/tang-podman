@@ -1,0 +1,113 @@
+From a0d2d266cb59c79c719e29d73377c0cdc108729d Mon Sep 17 00:00:00 2001
+From: Your Name <you@example.com>
+Date: Thu, 24 Dec 2026 18:07:41 +0400
+Subject: [PATCH] Log the client address in standalone mode
+
+tangd takes the client address for its log from REMOTE_ADDR. systemd
+sets it for each connection, but with --listen nobody does, so every
+line starts with "<unknown>".
+
+Set it from getpeername() in the child before the request is handled.
+
+Signed-off-by: Your Name <you@example.com>
+---
+ src/socket.c         | 23 +++++++++++++++++++++++
+ tests/log-standalone | 32 ++++++++++++++++++++++++++++++++
+ tests/meson.build    |  1 +
+ 3 files changed, 56 insertions(+)
+ create mode 100755 tests/log-standalone
+
+diff --git a/src/socket.c b/src/socket.c
+index 69c9b34..6a6ff31 100644
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -146,6 +146,28 @@ static int listen_port(socket_list **slist, int port)
+ 	return r;
+ }
+ 
++/* Same variable systemd sets for a per-connection service; http.c logs it. */
++static void set_remote_addr(int fd)
++{
++	struct sockaddr_storage peer;
++	socklen_t len = sizeof(peer);
++	char addr[INET6_ADDRSTRLEN];
++	const void *src;
++
++	if (getpeername(fd, (struct sockaddr *)&peer, &len) < 0)
++		return;
++
++	if (peer.ss_family == AF_INET)
++		src = &((struct sockaddr_in *)&peer)->sin_addr;
++	else if (peer.ss_family == AF_INET6)
++		src = &((struct sockaddr_in6 *)&peer)->sin6_addr;
++	else
++		return;
++
++	if (inet_ntop(peer.ss_family, src, addr, sizeof(addr)) != NULL)
++		setenv("REMOTE_ADDR", addr, 1);
++}
++
+ static void spawn_process(int fd, const char *jwkdir,
+ 			  process_request_func pfunc,
+ 			  socket_list *slist)
+@@ -158,6 +180,7 @@ static void spawn_process(int fd, const char *jwkdir,
+ 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
+ 			close(ptr->s);
+ 		}
++		set_remote_addr(fd);
+ 		/* Ensure that both stdout and stdin are set */
+ 		if (dup2(fd, STDOUT_FILENO) < 0) {
+ 			perror("dup2");
+diff --git a/tests/log-standalone b/tests/log-standalone
+new file mode 100755
+index 0000000..79b18c6
+--- /dev/null
++++ b/tests/log-standalone
+@@ -0,0 +1,32 @@
++#!/bin/sh -ex
++# vim: set tabstop=8 shiftwidth=4 softtabstop=4 expandtab smarttab colorcolumn=80:
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with this program.  If not, see <http://www.gnu.org/licenses/>.
++#
++
++. helpers
++
++trap 'on_exit' EXIT
++
++export TMP="$(mktemp -d)"
++mkdir -p "${TMP}/db"
++tangd-keygen "${TMP}/db" sig exc
++
++export PORT=$(random_port)
++start_standalone_server "${PORT}" 2>"${TMP}/log"
++export PID=$!
++wait_for_port "${PORT}"
++
++fetch /adv >/dev/null
++grep "^127\.0\.0\.1 GET /adv => 200" "${TMP}/log"
+diff --git a/tests/meson.build b/tests/meson.build
+index 7747680..42622cb 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -103,6 +103,7 @@ env.set('TANG_HAS_PQC', has_pqc ? '1' : '0')
+ 
+ test('adv-standalone', find_program('adv-standalone'), env: env, timeout: 360)
+ test('adv-standalone-endpoint', find_program('adv-standalone-endpoint'), env: env, timeout: 360)
++test('log-standalone', find_program('log-standalone'), env: env, timeout: 360)
+ test('adv-socat', find_program('adv-socat'), env: env, timeout: 360)
+ test('adv-socat-endpoint', find_program('adv-socat-endpoint'), env: env, timeout: 360)
+ test('rec-standalone', find_program('rec-standalone'), env: env, timeout: 360)
+-- 
+2.43.0
+

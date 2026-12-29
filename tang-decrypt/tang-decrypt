@@ -1,0 +1,46 @@
+#!/bin/bash
+# Kubernetes init container: decrypts clevis files with tang.
+#   ENCRYPTED_PATH  a file, or a directory: every *.jwe in it
+#   DECRYPTED_PATH  a directory: the name is kept without .jwe, or a file (only for a single input file)
+# Exits with an error if anything fails, then the pod does not start and Kubernetes retries.
+set -o errexit -o nounset -o pipefail
+shopt -s nullglob
+
+# 0640: the owner and the pod's fsGroup can read
+umask 0137
+
+if [ -d "${ENCRYPTED_PATH}" ]; then
+  files=("${ENCRYPTED_PATH%/}"/*.jwe)
+  if [ "${#files[@]}" -eq 0 ]; then
+    echo "no *.jwe files in ${ENCRYPTED_PATH}" >&2
+    exit 1
+  fi
+  if [ ! -d "${DECRYPTED_PATH}" ]; then
+    echo "ENCRYPTED_PATH is a directory, DECRYPTED_PATH must be an existing directory too: ${DECRYPTED_PATH}" >&2
+    exit 1
+  fi
+elif [ -f "${ENCRYPTED_PATH}" ]; then
+  files=("${ENCRYPTED_PATH}")
+else
+  echo "not found: ${ENCRYPTED_PATH}" >&2
+  exit 1
+fi
+
+failed=0
+for file in "${files[@]}"; do
+  if [ -d "${DECRYPTED_PATH}" ]; then
+    name=${file##*/}
+    target="${DECRYPTED_PATH%/}/${name%.jwe}"
+  else
+    target=${DECRYPTED_PATH}
+  fi
+  tmp="${target%/*}/.${target##*/}.tmp"
+  if timeout "${TIMEOUT}" clevis decrypt < "${file}" > "${tmp}"; then
+    mv "${tmp}" "${target}"
+    echo "decrypted: ${target}"
+  else
+    echo "FAILED: ${file}" >&2
+    failed=1
+  fi
+done
+exit "${failed}"

@@ -1,0 +1,120 @@
+--- a/src/socket.c
++++ b/src/socket.c
+@@ -16,6 +16,7 @@
+  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#define _GNU_SOURCE
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -29,6 +30,11 @@
+ #include <errno.h>
+ #include <sys/wait.h>
+ #include <signal.h>
++#include <fcntl.h>
++#include <time.h>
++#include <linux/landlock.h>
++#include <sys/prctl.h>
++#include <sys/syscall.h>
+ 
+ #include "socket.h"
+ 
+@@ -146,6 +152,69 @@
+ 	return r;
+ }
+ 
++/* Drop a client that has not finished within this many seconds. */
++#define CLIENT_TIMEOUT 30
++
++/*
++ * From here on: read the key directory, nothing else. No writes, no exec, no
++ * other files, no new TCP listeners or connections. An old kernel without
++ * landlock is not an error, the server then runs without this layer.
++ */
++static void restrict_self(const char *jwkdir)
++{
++	struct landlock_ruleset_attr rules = {
++		.handled_access_fs = (LANDLOCK_ACCESS_FS_MAKE_SYM << 1) - 1
++	};
++	struct landlock_path_beneath_attr keys = {
++		.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
++	};
++	int abi, fd = -1;
++
++	abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
++	if (abi < 1) {
++		fprintf(stderr, "landlock: not available\n");
++		return;
++	}
++	if (abi >= 2)
++		rules.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
++	if (abi >= 3)
++		rules.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
++	if (abi >= 4)
++		rules.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
++
++	keys.parent_fd = open(jwkdir, O_PATH | O_CLOEXEC);
++	if (keys.parent_fd >= 0)
++		fd = syscall(SYS_landlock_create_ruleset, &rules, sizeof(rules), 0);
++	if (fd < 0 ||
++	    syscall(SYS_landlock_add_rule, fd, LANDLOCK_RULE_PATH_BENEATH, &keys, 0) != 0 ||
++	    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
++	    syscall(SYS_landlock_restrict_self, fd, 0) != 0) {
++		perror("landlock");
++		exit(EXIT_FAILURE);
++	}
++	close(fd);
++	close(keys.parent_fd);
++	fprintf(stderr, "landlock: on, version %d\n", abi);
++}
++
++/* PID 1 has no default action for SIGTERM, without this a stop waits for SIGKILL */
++static void handle_term(int sig)
++{
++	_exit(EXIT_SUCCESS);
++}
++
++/* http.c logs REMOTE_ADDR */
++static void export_peer(int fd)
++{
++	struct sockaddr_storage peer;
++	socklen_t len = sizeof(peer);
++	char host[NI_MAXHOST];
++
++	if (getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
++	    getnameinfo((struct sockaddr *)&peer, len, host, sizeof(host), NULL, 0, NI_NUMERICHOST) == 0)
++		setenv("REMOTE_ADDR", host, 1);
++}
++
+ static void spawn_process(int fd, const char *jwkdir,
+ 			  process_request_func pfunc,
+ 			  socket_list *slist)
+@@ -158,6 +227,8 @@
+ 		for (ptr = slist; ptr != NULL; ptr = ptr->next) {
+ 			close(ptr->s);
+ 		}
++		alarm(CLIENT_TIMEOUT);
++		export_peer(fd);
+ 		/* Ensure that both stdout and stdin are set */
+ 		if (dup2(fd, STDOUT_FILENO) < 0) {
+ 			perror("dup2");
+@@ -197,6 +268,9 @@
+ 	sigemptyset (&new_action.sa_mask);
+ 	new_action.sa_flags = 0;
+ 	sigaction(SIGCHLD, &new_action, NULL);
++	new_action.sa_handler = handle_term;
++	sigaction(SIGTERM, &new_action, NULL);
++	sigaction(SIGINT, &new_action, NULL);
+ 
+ 	r = listen_port(&slist, port);
+ 	if (r < 0) {
+@@ -206,6 +280,8 @@
+ 		}
+ 		return -1;
+ 	}
++	tzset(); /* reads the TZ file, landlock closes it below */
++	restrict_self(jwkdir);
+ 
+ 	while (1) {
+ 		FD_ZERO(&read_fds);

@@ -1,0 +1,22 @@
+# Key material — never commit
+tang-keys.age
+keys/
+*.jwk
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+*.csr
+*.jks
+
+# Certificates
+*.crt
+*.cer
+
+# Logs
+*.log
+
+# Local tooling databases and caches
+.codegraph/*
+!.codegraph/.gitignore

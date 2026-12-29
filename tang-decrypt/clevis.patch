@@ -1,0 +1,120 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,7 +1,5 @@
+ subdir('bash')
+-subdir('luks')
+ subdir('pins')
+-subdir('initramfs-tools')
+ 
+ bins += join_paths(meson.current_source_dir(), 'clevis-decrypt')
+ mans += join_paths(meson.current_source_dir(), 'clevis-decrypt.1')
+--- a/src/pins/tang/clevis-decrypt-tang
++++ b/src/pins/tang/clevis-decrypt-tang
+@@ -80,6 +80,8 @@
+     echo "JWE missing required 'clevis.tang.url' header parameter!" >&2
+     exit 1
+ fi
++# one or more addresses separated by spaces, the first one that has the key is used
++read -r -a urls <<< "${TANG_URL:-$url}"
+ 
+ # Optional (m)TLS parameters. Absent for JWEs created without mTLS, in which
+ # case curl behaves exactly as before.
+@@ -95,7 +97,7 @@
+ [ -n "$cert" ]   && [ ! -f "$cert" ]   && { echo "mTLS client cert '$cert' not found (is it in the initramfs?)" >&2; exit 1; }
+ [ -n "$key" ]    && [ ! -f "$key" ]    && { echo "mTLS client key '$key' not found (is it in the initramfs?)" >&2; exit 1; }
+ 
+-curl_opts=()
++curl_opts=(--connect-timeout 5 --max-time 10)
+ [ -n "$cacert" ] && curl_opts+=(--cacert "$cacert")
+ [ -n "$cert" ]   && curl_opts+=(--cert "$cert")
+ [ -n "$key" ]    && curl_opts+=(--key "$key")
+@@ -112,10 +114,14 @@
+ 
+ xfr="$(jose jwk exc -i '{"alg":"ECMR"}' -l- -r- <<< "$clt$eph")"
+ 
+-rec_url="$url/rec/$kid"
+ ct="Content-Type: application/jwk+json"
+-if ! full_rep="$(curl -sfg "${curl_opts[@]}" -X POST -H "$ct" --data-binary @- "$rec_url" <<< "$xfr")"; then
+-    echo "Error communicating with server $url" >&2
++full_rep=
++for url in "${urls[@]}"; do
++    full_rep="$(curl -sfg "${curl_opts[@]}" -X POST -H "$ct" --data-binary @- "$url/rec/$kid" <<< "$xfr")" && break
++    full_rep=
++done
++if [ -z "$full_rep" ]; then
++    echo "No server has key $kid: ${urls[*]}" >&2
+     exit 1
+ fi
+ 
+--- a/src/pins/tang-pqc/decrypt_main.cpp
++++ b/src/pins/tang-pqc/decrypt_main.cpp
+@@ -28,8 +28,10 @@
+ 
+ #include <array>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iostream>
++#include <sstream>
+ #include <string>
+ #include <unistd.h>
+ 
+@@ -99,7 +101,8 @@
+     if (!urlVal)
+         throw PinError(
+             "JWE missing required 'clevis.tang.url' header!");
+-    hdr.url = urlVal;
++    const char* urlEnv = std::getenv("TANG_URL");
++    hdr.url = urlEnv && *urlEnv ? urlEnv : urlVal;
+ 
+     auto kemCtVal = json_string_value(
+         json_object_get(tang, "clevis_kem_ct"));
+@@ -444,6 +447,24 @@
+     return result;
+ }
+ 
++// The url may hold several addresses separated by spaces: use the first
++// server that has the key of this binding.
++TangClient findServer(const JweHeader& hdr)
++{
++    std::istringstream urls(hdr.url);
++    std::string url;
++    while (urls >> url) {
++        TangClient tang(url, hdr.tls);
++        try {
++            tang.fetchKemKeyByThumbprint(hdr.kemKid);
++            return tang;
++        } catch (const PinError&) {
++            continue;
++        }
++    }
++    throw PinError("No server has key " + hdr.kemKid + ": " + hdr.url);
++}
++
+ } // anonymous namespace
+ 
+ int main(int argc, char* argv[])
+@@ -497,7 +518,7 @@
+             serverPubHint = findServerKeyInAdv(
+                 hdr.advertisement.get(), hdr.kid);
+ 
+-        TangClient tang(hdr.url, hdr.tls);
++        auto tang = findServer(hdr);
+ 
+         JsonPtr advJwks;
+         if (hdr.advertisement) {
+--- a/src/pins/tang-pqc/tang_client.cpp
++++ b/src/pins/tang-pqc/tang_client.cpp
+@@ -136,10 +136,10 @@
+         curl.get(), CURLOPT_FOLLOWLOCATION, 0L,
+         "CURLOPT_FOLLOWLOCATION");
+     curlSetoptChecked(
+-        curl.get(), CURLOPT_CONNECTTIMEOUT, 10L,
++        curl.get(), CURLOPT_CONNECTTIMEOUT, 5L,
+         "CURLOPT_CONNECTTIMEOUT");
+     curlSetoptChecked(
+-        curl.get(), CURLOPT_TIMEOUT, 30L, "CURLOPT_TIMEOUT");
++        curl.get(), CURLOPT_TIMEOUT, 10L, "CURLOPT_TIMEOUT");
+ 
+     curlSetoptChecked(
+         curl.get(), CURLOPT_MAXFILESIZE_LARGE,

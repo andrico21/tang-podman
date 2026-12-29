@@ -1,0 +1,26 @@
+# ~/.config/containers/systemd/tang.container
+[Unit]
+Description=Tang server
+
+[Container]
+ContainerName=tang
+# or tang:alpine
+Image=localhost/tang:debian
+PublishPort=8080:8080
+Mount=type=volume,source=tang-keys,destination=/keys,readonly=true,noexec,nosuid,nodev
+
+ReadOnly=true
+ReadOnlyTmpfs=false
+DropCapability=all
+NoNewPrivileges=true
+SeccompProfile=%h/.config/containers/tang-seccomp.json
+PidsLimit=128
+# private keys must not reach a core dump or swap
+Ulimit=core=0
+PodmanArgs=--memory=128m --memory-swap=128m
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

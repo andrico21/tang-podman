@@ -1,0 +1,42 @@
+#!/bin/bash
+# Encrypts stdin for one or several tang servers, writes to stdout.
+#   tang-encrypt http://a=THUMBPRINT
+#   tang-encrypt --threshold=2 http://a=THUMBPRINT http://b=THUMBPRINT http://c=THUMBPRINT
+# --threshold: how many of the servers are needed to decrypt, default is all of them.
+# --pin=tang:  for servers without ML-KEM keys, default is tang-pqc.
+set -o errexit -o nounset -o pipefail
+
+usage() {
+  echo "${1}" >&2
+  echo "usage: tang-encrypt [--threshold=N] [--pin=tang|tang-pqc] URL=THUMBPRINT..." >&2
+  exit 2
+}
+
+pin=tang-pqc
+threshold=
+servers=()
+for arg; do
+  case "${arg}" in
+    --threshold=*) threshold=${arg#*=} ;;
+    --pin=tang|--pin=tang-pqc) pin=${arg#*=} ;;
+    -*) usage "unknown option: ${arg}" ;;
+    *)
+      url=${arg%=*}
+      thp=${arg##*=}
+      [[ "${url}" =~ ^https?://[^\"\\[:space:]]+$ ]] || usage "bad address: ${arg}"
+      [[ "${thp}" =~ ^[A-Za-z0-9_-]{43}$ ]] || usage "bad thumbprint: ${arg}"
+      servers+=("{\"url\":\"${url}\",\"thp\":\"${thp}\"}")
+      ;;
+  esac
+done
+
+count=${#servers[@]}
+[ "${count}" -gt 0 ] || usage "no servers"
+threshold=${threshold:-${count}}
+[[ "${threshold}" =~ ^[1-9][0-9]*$ ]] && [ "${threshold}" -le "${count}" ] || usage "threshold must be from 1 to ${count}"
+
+if [ "${count}" -eq 1 ]; then
+  exec clevis encrypt "${pin}" "${servers[0]}"
+fi
+IFS=,
+exec clevis encrypt sss "{\"t\":${threshold},\"pins\":{\"${pin}\":[${servers[*]}]}}"

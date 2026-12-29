@@ -1,0 +1,88 @@
+# Keys come from the Secret "tang-keys", see README. Works with the "restricted" Pod Security
+# level and with the OpenShift restricted-v2 SCC (any uid).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tang
+  labels:
+    app.kubernetes.io/name: tang
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tang
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tang
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: tang
+      containers:
+        - name: tang
+          image: registry.example.com/tang:debian
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # port only: a bad Secret takes the pod out of the Service, not into a restart loop
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /adv
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+      volumes:
+        - name: keys
+          secret:
+            secretName: tang-keys
+            # the pod may run under any uid; nothing else runs in it
+            defaultMode: 0444
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tang
+  labels:
+    app.kubernetes.io/name: tang
+spec:
+  # clients unlock disks from outside the cluster
+  type: LoadBalancer
+  # keeps the client address in the log
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: tang
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
