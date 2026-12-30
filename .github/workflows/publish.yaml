@@ -179,8 +179,9 @@ jobs:
             -H 'content-type: application/json' \
             --data "$(jq -n --arg username "${DOCKERHUB_USERNAME}" --arg password "${DOCKERHUB_TOKEN}" \
               '{username: $username, password: $password}')" | jq -er .token)"
-          payload="$(jq -n --arg description "${description}" --rawfile full_description "${readme}" \
-            '{description: $description, full_description: $full_description}')"
+          payload="$(jq -n --arg description "${description}" --rawfile readme "${readme}" \
+            --arg repo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            '{description: $description, full_description: "Source: <\($repo)>\n\n\($readme)"}')"
           endpoint="https://hub.docker.com/v2/repositories/${DOCKERHUB_USERNAME}/${{ matrix.image }}/"
           for scheme in Bearer JWT; do
             code="$(curl -sS -o /dev/null -w '%{http_code}' -X PATCH "${endpoint}" \
